@@ -48,33 +48,38 @@ pub enum RecoveryAction {
 
 #[derive(Default)]
 pub struct CaptureRecovery {
-    unavailable_frames: u32,
+    unavailable_since: Option<Instant>,
     restarts: u32,
     healthy_since: Option<Instant>,
 }
 
 impl CaptureRecovery {
     pub fn frame_received(&mut self, now: Instant) {
-        self.unavailable_frames = 0;
+        self.unavailable_since = None;
         let since = *self.healthy_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= Duration::from_secs(30) {
+        if now.saturating_duration_since(since) >= Duration::from_secs(2) {
             self.restarts = 0;
         }
     }
 
-    pub fn failed(&mut self, error: &CaptureError) -> RecoveryAction {
+    pub fn failed(&mut self, error: &CaptureError, now: Instant) -> RecoveryAction {
         self.healthy_since = None;
         match error {
             CaptureError::InvalidFrame(_) => return RecoveryAction::Pause,
             CaptureError::Unavailable(_) => {
-                self.unavailable_frames = self.unavailable_frames.saturating_add(1);
-                if self.unavailable_frames < 4 {
+                // Native buffer setup is asynchronous, especially during HDMI
+                // handshakes on webOS 26. Four polls (67 ms at 60 Hz) can tear
+                // down a working stream before its first buffer arrives. Keep
+                // polling this lease for a bounded interval; use a frame as
+                // soon as it arrives rather than sleeping for a fixed delay.
+                let since = *self.unavailable_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < Duration::from_secs(2) {
                     return RecoveryAction::Retry;
                 }
             }
             CaptureError::RestartRequired { .. } => {}
         }
-        self.unavailable_frames = 0;
+        self.unavailable_since = None;
         if self.restarts >= 3 {
             return RecoveryAction::Pause;
         }
@@ -204,43 +209,79 @@ mod tests {
     #[test]
     fn transient_outages_and_repeated_transitions_have_bounded_recovery() {
         let mut recovery = CaptureRecovery::default();
+        let mut now = Instant::now();
         for expected_delay in [750, 1500, 3000] {
-            for _ in 0..3 {
-                assert_eq!(recovery.failed(&unavailable(11)), RecoveryAction::Retry);
-            }
             assert_eq!(
-                recovery.failed(&unavailable(11)),
+                recovery.failed(&unavailable(13), now),
+                RecoveryAction::Retry
+            );
+            now += Duration::from_millis(1999);
+            assert_eq!(
+                recovery.failed(&unavailable(13), now),
+                RecoveryAction::Retry
+            );
+            now += Duration::from_millis(1);
+            assert_eq!(
+                recovery.failed(&unavailable(13), now),
                 RecoveryAction::Restart(Duration::from_millis(expected_delay))
             );
             // One valid frame must not erase the budget for a flapping source.
-            recovery.frame_received(Instant::now());
+            recovery.frame_received(now);
         }
         let transition = CaptureError::RestartRequired {
             backend: "DILE_VT",
             reason: "format changed",
         };
-        assert_eq!(recovery.failed(&transition), RecoveryAction::Pause);
-        let healthy = Instant::now();
-        recovery.frame_received(healthy);
-        recovery.frame_received(healthy + Duration::from_secs(30));
+        assert_eq!(recovery.failed(&transition, now), RecoveryAction::Pause);
+        recovery.frame_received(now);
+        recovery.frame_received(now + Duration::from_secs(2));
         assert_eq!(
-            recovery.failed(&transition),
+            recovery.failed(&transition, now + Duration::from_secs(2)),
             RecoveryAction::Restart(Duration::from_millis(750))
         );
     }
 
     #[test]
+    fn buffer_readiness_uses_elapsed_time_instead_of_poll_count() {
+        for fps in [20, 30, 60] {
+            let mut recovery = CaptureRecovery::default();
+            let now = Instant::now();
+            // Every poll through the first second must keep the native lease.
+            for frame in 0..fps {
+                assert_eq!(
+                    recovery.failed(
+                        &unavailable(13),
+                        now + Duration::from_secs_f64(frame as f64 / fps as f64)
+                    ),
+                    RecoveryAction::Retry
+                );
+            }
+            recovery.frame_received(now + Duration::from_secs(1));
+            // A successful frame resets the outage clock immediately.
+            assert_eq!(
+                recovery.failed(&unavailable(13), now + Duration::from_secs(3)),
+                RecoveryAction::Retry
+            );
+        }
+    }
+
+    #[test]
     fn successful_frame_clears_a_short_outage_and_invalid_frames_pause_immediately() {
         let mut recovery = CaptureRecovery::default();
-        for _ in 0..3 {
-            assert_eq!(recovery.failed(&unavailable(-5)), RecoveryAction::Retry);
-        }
-        recovery.frame_received(Instant::now());
-        assert_eq!(recovery.failed(&unavailable(-5)), RecoveryAction::Retry);
+        let now = Instant::now();
+        assert_eq!(
+            recovery.failed(&unavailable(-5), now),
+            RecoveryAction::Retry
+        );
+        recovery.frame_received(now);
+        assert_eq!(
+            recovery.failed(&unavailable(-5), now),
+            RecoveryAction::Retry
+        );
         let source = anyhow::Error::new(std::io::Error::from_raw_os_error(22))
             .context("NV12 dimensions invalid");
         let invalid = CaptureError::from(source);
-        assert_eq!(recovery.failed(&invalid), RecoveryAction::Pause);
+        assert_eq!(recovery.failed(&invalid, now), RecoveryAction::Pause);
         assert!(std::error::Error::source(&invalid).is_some());
         if let CaptureError::InvalidFrame(source) = invalid {
             assert_eq!(

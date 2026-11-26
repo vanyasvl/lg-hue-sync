@@ -87,6 +87,14 @@ the dashboard's video snapshot shares the cached video subscription. Audio-drive
 ARC and cached genre diagnostics are sampled on request.
 No foreground-app identifiers, titles or reply bodies are exposed in error logs.
 
+Linux Luna children cannot inherit native capture descriptors. If webOS 26 reports
+`vtCapture_init` code 11 after a source/power transition, inspect the daemon's
+`luna-send` children for inherited `/dev/video*` handles as well as other capture
+owners. Code 11 alone does not identify the failed native operation. Validate a
+fix by checking child descriptors and successful hardware frames across repeated
+HDMI switches and Stop/Start while the service's MainPID stays unchanged. Also
+repeat after standby/wake; verify Manual Stop remains stopped after a switch.
+
 A known MAIN HDMI disconnect/mute or change in port, dimensions or frame rate
 arms a separate transition hold. The daemon replays the last successful output
 without updating sampling history until a ready signal supplies a non-black frame,

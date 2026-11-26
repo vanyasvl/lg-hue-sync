@@ -36,6 +36,20 @@ the bounded Luna transport. Latest-value watch channels deduplicate unchanged re
 only disconnected/refused streams use bounded query fallback and reconnect attempts.
 Power receipts are timestamped so cached observations cannot overwrite newer display
 commands. MAIN HDMI video events also supply automatic capture cadence and diagnostics.
+On Linux, both one-shot queries and persistent Luna children mark all descriptors
+above stdio close-on-exec in the forked child. webOS 26's native capture stack can
+open `/dev/video60` without that flag: an inherited descriptor keeps the device
+busy after the daemon tears down capture, causing subsequent `vtCapture_init`
+calls to return 11. Child-side isolation also covers subscription reconnects that
+race native opens. It uses the `close_range` syscall when supported, with an
+allocation-free `/proc/self/fd` fallback for older kernels; the parent capture
+handle and Rust's exec-error pipe remain intact. No service restart is involved.
+Empty native buffers are polled on the same lease for up to two seconds before
+capture is recreated; the first valid frame resumes processing immediately.
+This deadline is independent of capture FPS. Three unsuccessful recreations
+still fault, and invalid frame memory still faults immediately. Two seconds of
+continuous valid frames restore the recreation budget, so separate HDMI changes
+do not accumulate against one another as if they were a single failed startup.
 A separate five-second transition hold preserves successful output across known
 signal changes, without feeding held colours into sampling history. It ends on a ready,
 non-black frame, timeout, lost feed or policy pause. Expired holds cannot be rearmed by
