@@ -44,8 +44,9 @@ calls to return 11. Child-side isolation also covers subscription reconnects tha
 race native opens. It uses the `close_range` syscall when supported, with an
 allocation-free `/proc/self/fd` fallback for older kernels; the parent capture
 handle and Rust's exec-error pipe remain intact. No service restart is involved.
-Empty native buffers are polled on the same lease for up to two seconds before
-capture is recreated; the first valid frame resumes processing immediately.
+Empty native buffers are polled on the same lease for up to two seconds or while
+the HDMI transition hold is active. The outage timer runs during the hold, and
+the first valid frame resumes processing immediately.
 This deadline is independent of capture FPS. Three unsuccessful recreations
 still fault, and invalid frame memory still faults immediately. Two seconds of
 continuous valid frames restore the recreation budget, so separate HDMI changes

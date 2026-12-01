@@ -62,7 +62,12 @@ impl CaptureRecovery {
         }
     }
 
-    pub fn failed(&mut self, error: &CaptureError, now: Instant) -> RecoveryAction {
+    pub fn failed(
+        &mut self,
+        error: &CaptureError,
+        now: Instant,
+        signal_transition: bool,
+    ) -> RecoveryAction {
         self.healthy_since = None;
         match error {
             CaptureError::InvalidFrame(_) => return RecoveryAction::Pause,
@@ -73,7 +78,9 @@ impl CaptureRecovery {
                 // polling this lease for a bounded interval; use a frame as
                 // soon as it arrives rather than sleeping for a fixed delay.
                 let since = *self.unavailable_since.get_or_insert(now);
-                if now.saturating_duration_since(since) < Duration::from_secs(2) {
+                if signal_transition
+                    || now.saturating_duration_since(since) < Duration::from_secs(2)
+                {
                     return RecoveryAction::Retry;
                 }
             }
@@ -212,17 +219,17 @@ mod tests {
         let mut now = Instant::now();
         for expected_delay in [750, 1500, 3000] {
             assert_eq!(
-                recovery.failed(&unavailable(13), now),
+                recovery.failed(&unavailable(13), now, false),
                 RecoveryAction::Retry
             );
             now += Duration::from_millis(1999);
             assert_eq!(
-                recovery.failed(&unavailable(13), now),
+                recovery.failed(&unavailable(13), now, false),
                 RecoveryAction::Retry
             );
             now += Duration::from_millis(1);
             assert_eq!(
-                recovery.failed(&unavailable(13), now),
+                recovery.failed(&unavailable(13), now, false),
                 RecoveryAction::Restart(Duration::from_millis(expected_delay))
             );
             // One valid frame must not erase the budget for a flapping source.
@@ -232,12 +239,38 @@ mod tests {
             backend: "DILE_VT",
             reason: "format changed",
         };
-        assert_eq!(recovery.failed(&transition, now), RecoveryAction::Pause);
+        assert_eq!(
+            recovery.failed(&transition, now, false),
+            RecoveryAction::Pause
+        );
         recovery.frame_received(now);
         recovery.frame_received(now + Duration::from_secs(2));
         assert_eq!(
-            recovery.failed(&transition, now + Duration::from_secs(2)),
+            recovery.failed(&transition, now + Duration::from_secs(2), false),
             RecoveryAction::Restart(Duration::from_millis(750))
+        );
+    }
+
+    #[test]
+    fn signal_hold_defers_recreation_without_resetting_the_outage_clock() {
+        let start = Instant::now();
+        let mut recovery = CaptureRecovery::default();
+        for elapsed in [0, 2, 4] {
+            assert_eq!(
+                recovery.failed(&unavailable(13), start + Duration::from_secs(elapsed), true),
+                RecoveryAction::Retry
+            );
+        }
+        let expired = start + Duration::from_secs(5);
+        assert_eq!(
+            recovery.failed(&unavailable(13), expired, false),
+            RecoveryAction::Restart(Duration::from_millis(750))
+        );
+
+        let invalid = CaptureError::from(anyhow::anyhow!("invalid plane"));
+        assert_eq!(
+            recovery.failed(&invalid, expired, true),
+            RecoveryAction::Pause
         );
     }
 
@@ -251,7 +284,8 @@ mod tests {
                 assert_eq!(
                     recovery.failed(
                         &unavailable(13),
-                        now + Duration::from_secs_f64(frame as f64 / fps as f64)
+                        now + Duration::from_secs_f64(frame as f64 / fps as f64),
+                        false,
                     ),
                     RecoveryAction::Retry
                 );
@@ -259,7 +293,7 @@ mod tests {
             recovery.frame_received(now + Duration::from_secs(1));
             // A successful frame resets the outage clock immediately.
             assert_eq!(
-                recovery.failed(&unavailable(13), now + Duration::from_secs(3)),
+                recovery.failed(&unavailable(13), now + Duration::from_secs(3), false),
                 RecoveryAction::Retry
             );
         }
@@ -270,18 +304,18 @@ mod tests {
         let mut recovery = CaptureRecovery::default();
         let now = Instant::now();
         assert_eq!(
-            recovery.failed(&unavailable(-5), now),
+            recovery.failed(&unavailable(-5), now, false),
             RecoveryAction::Retry
         );
         recovery.frame_received(now);
         assert_eq!(
-            recovery.failed(&unavailable(-5), now),
+            recovery.failed(&unavailable(-5), now, false),
             RecoveryAction::Retry
         );
         let source = anyhow::Error::new(std::io::Error::from_raw_os_error(22))
             .context("NV12 dimensions invalid");
         let invalid = CaptureError::from(source);
-        assert_eq!(recovery.failed(&invalid, now), RecoveryAction::Pause);
+        assert_eq!(recovery.failed(&invalid, now, false), RecoveryAction::Pause);
         assert!(std::error::Error::source(&invalid).is_some());
         if let CaptureError::InvalidFrame(source) = invalid {
             assert_eq!(
